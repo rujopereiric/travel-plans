@@ -62,23 +62,46 @@ async function fetchBox(box, depth = 0) {
   return null;
 }
 
+// The country is fetched as a fixed grid of tiles, each with its own timestamp in the file (`tiles`). A tile that fails keeps
+// its previous places, and every tile that succeeds is committed straight away, so busy servers can no longer throw away
+// a whole night's work: the next run only retries the tiles that are missing or older than 20 days.
+const [S0, W0, N0, E0] = OSM_BOX, LAT_STEP = 2, LON_STEP = 4, TILES = [];
+for (let s = S0; s < N0; s += LAT_STEP) for (let w = W0; w < E0; w += LON_STEP) TILES.push([s, w, Math.min(s + LAT_STEP, N0), Math.min(w + LON_STEP, E0)]);
+const tkey = t => t[0] + ',' + t[1];
+// a place belongs to exactly one tile (south/west edges inclusive; the country's north/east edges too)
+const inTile = (r, t) => r[2] >= t[0] && (r[2] < t[2] || t[2] === N0 && r[2] <= N0) && r[3] >= t[1] && (r[3] < t[3] || t[3] === E0 && r[3] <= E0);
+
 const file = path.join(dir, 'osm', 'iceland.json');
 fs.mkdirSync(path.dirname(file), { recursive: true });
 const old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-// scheduled runs only refresh a file older than 20 days, so a run that meets busy servers just tries again tomorrow
-if (old && !process.argv.includes('--force') && Date.now() - old.at < 20 * 864e5) { console.log('osm/iceland.json is fresh, skipped'); process.exit(0); }
-const els = await fetchBox(OSM_BOX);
-if (!els) { console.log('FAILED, keeping the previous file if any'); process.exit(1); }
-const byId = new Map();
-for (const el of els) { const row = osmRow(el); if (row) byId.set(row[0], row); }
-const items = osmDedupe([...byId.values()].sort((a, b) => a[0] < b[0] ? -1 : 1));   // stable order: unchanged data, unchanged file
-if (old && JSON.stringify(old.items) === JSON.stringify(items)) { console.log(`${items.length} places, unchanged`); process.exit(0); }
-fs.writeFileSync(file, JSON.stringify({ at: Date.now(), source: 'OpenStreetMap contributors (ODbL)', items }) + '\n');
-const counts = {}; for (const r of items) counts[r[4]] = (counts[r[4]] || 0) + 1;
-console.log(`${items.length} places, ${Math.round(fs.statSync(file).size / 1024)} KB → osm/iceland.json`, counts);
-if (process.env.OSM_COMMIT) {
-  const sh = c => execSync(c, { stdio: 'inherit', cwd: path.dirname(dir) });
-  sh('git add iceland-planner/osm/iceland.json');
-  sh('git commit -q -m "Iceland planner: update OpenStreetMap data"');
-  for (let i = 0; i < 3; i++) { try { sh('git pull -q --rebase origin main && git push -q origin HEAD:main'); break; } catch (e) { await sleep(5000); } }
+let items = old ? old.items : [];
+const tiles = {};
+for (const t of TILES) tiles[tkey(t)] = old ? (old.tiles?.[tkey(t)] ?? old.at) : 0;   // a file from before tiles counts as fetched on its own date
+const force = process.argv.includes('--force');
+const todo = TILES.filter(t => force || Date.now() - tiles[tkey(t)] >= 20 * 864e5);
+if (!todo.length) { console.log('osm/iceland.json is fresh, skipped'); process.exit(0); }
+
+let failed = 0;
+for (const t of todo) {
+  console.log(`tile ${tkey(t)} · [${t.join(',')}]`);
+  const els = await fetchBox(t);
+  if (!els) { failed++; console.log('  FAILED, keeping the previous places for this tile'); continue; }
+  const byId = new Map();
+  for (const el of els) { const row = osmRow(el); if (row && inTile(row, t)) byId.set(row[0], row); }
+  const fresh = [...byId.values()];
+  const next = osmDedupe([...items.filter(r => !inTile(r, t)), ...fresh].sort((a, b) => a[0] < b[0] ? -1 : 1));   // stable order: unchanged data, unchanged file
+  tiles[tkey(t)] = Date.now();
+  const same = JSON.stringify(next) === JSON.stringify(items);
+  items = next;
+  fs.writeFileSync(file, JSON.stringify({ at: Date.now(), source: 'OpenStreetMap contributors (ODbL)', tiles, items }) + '\n');
+  console.log(`  ${fresh.length} places in this tile, ${items.length} in total${same ? ' (unchanged)' : ''}, ${Math.round(fs.statSync(file).size / 1024)} KB`);
+  // in the GitHub Action, publish each tile as soon as it's done
+  if (process.env.OSM_COMMIT) {
+    const sh = c => execSync(c, { stdio: 'inherit', cwd: path.dirname(dir) });
+    sh('git add iceland-planner/osm/iceland.json');
+    sh(`git commit -q -m "Iceland planner: update OpenStreetMap data for tile ${tkey(t)}"`);
+    for (let i = 0; i < 3; i++) { try { sh('git pull -q --rebase origin main && git push -q origin HEAD:main'); break; } catch (e) { await sleep(5000); } }
+  }
+  await sleep(10000);   // be gentle with the public servers
 }
+if (failed) { console.log(`${failed} of ${todo.length} tile(s) failed; the next run retries them`); process.exitCode = failed === todo.length ? 1 : 0; }
